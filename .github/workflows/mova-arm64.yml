@@ -5,10 +5,16 @@ on:
     - cron: '0 2 * * *'
       timezone: America/New_York
   workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Build the original 0.3.20 enrollment image by revision only, leaving latest untouched
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 concurrency:
-  group: mova-arm64
+  group: mova-arm64-${{ inputs.bootstrap && 'bootstrap' || 'daily' }}
   cancel-in-progress: false
 
 env:
@@ -29,17 +35,21 @@ jobs:
       - id: source
         name: Compare upstream main with the published image
         env:
+          BOOTSTRAP: ${{ inputs.bootstrap }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          sha=$(git ls-remote --exit-code "$UPSTREAM" refs/heads/main | cut -f1)
+          if [[ "$BOOTSTRAP" == true ]]; then
+            sha=bb9ec9ceae300f4d2a3ee282d4fa50940146a196
+          else
+            sha=$(git ls-remote --exit-code "$UPSTREAM" refs/heads/main | cut -f1)
+          fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Upstream revision: $sha" >> "$GITHUB_STEP_SUMMARY"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           if docker manifest inspect "$IMAGE:sha-$sha" > candidate.json &&
-             docker manifest inspect "$IMAGE:latest" > current.json &&
-             cmp -s candidate.json current.json; then
+             { [[ "$BOOTSTRAP" == true ]] || { docker manifest inspect "$IMAGE:latest" > current.json && cmp -s candidate.json current.json; }; }; then
             echo 'Already published. No rebuild needed.' >> "$GITHUB_STEP_SUMMARY"
             echo 'build=false' >> "$GITHUB_OUTPUT"
           else
@@ -107,13 +117,17 @@ jobs:
           tag="$IMAGE:sha-$REVISION"
           test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
           test "$(docker image inspect "$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
-          docker tag "$tag" "$IMAGE:latest"
       - name: Publish the revision before advancing the rolling tag
         env:
+          BOOTSTRAP: ${{ inputs.bootstrap }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE:sha-$REVISION"
-          docker push "$IMAGE:latest"
-          echo "Published $IMAGE:latest for $REVISION" >> "$GITHUB_STEP_SUMMARY"
+          echo "Published $IMAGE:sha-$REVISION" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$BOOTSTRAP" != true ]]; then
+            docker tag "$IMAGE:sha-$REVISION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+            echo "Updated $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
+          fi
