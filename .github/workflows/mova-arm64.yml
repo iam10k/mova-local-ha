@@ -1,0 +1,119 @@
+name: Daily MOVA ARM64 image
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+      timezone: America/New_York
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: mova-arm64
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/iam10k/mova-local-ha
+  UPSTREAM: https://github.com/JustAnotherPU/mova-local-ha.git
+
+jobs:
+  check:
+    if: github.repository == 'iam10k/mova-local-ha' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - id: source
+        name: Compare upstream main with the published image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote --exit-code "$UPSTREAM" refs/heads/main | cut -f1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream revision: $sha" >> "$GITHUB_STEP_SUMMARY"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE:sha-$sha" > candidate.json &&
+             docker manifest inspect "$IMAGE:latest" > current.json &&
+             cmp -s candidate.json current.json; then
+            echo 'Already published. No rebuild needed.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      REVISION: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Fetch the exact upstream commit and run its test suite
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git fetch --depth=1 --no-tags "$UPSTREAM" "$REVISION"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          python -m pip install pytest
+          python -m pytest -q
+      - name: Build and check the standalone container
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          tag="$IMAGE:sha-$REVISION"
+          docker build --platform linux/arm64 --provenance=false \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.url=https://github.com/JustAnotherPU/mova-local-ha/commit/$REVISION" \
+            -t "$tag" source
+          docker run --rm --network none --read-only --cap-drop ALL --user 1000:1000 \
+            --entrypoint python3 "$tag" -B -c 'import mova_local.__main__, mova_local.extras'
+          docker save "$tag" | gzip -1 > "$RUNNER_TEMP/mova.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mova-arm64
+          path: ${{ runner.temp }}/mova.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    env:
+      REVISION: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mova-arm64
+      - name: Validate the image without running upstream code
+        run: |
+          set -euo pipefail
+          docker load -i mova.tar.gz
+          tag="$IMAGE:sha-$REVISION"
+          test "$(docker image inspect "$tag" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
+          test "$(docker image inspect "$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
+          docker tag "$tag" "$IMAGE:latest"
+      - name: Publish the revision before advancing the rolling tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$REVISION"
+          docker push "$IMAGE:latest"
+          echo "Published $IMAGE:latest for $REVISION" >> "$GITHUB_STEP_SUMMARY"
