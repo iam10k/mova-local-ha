@@ -75,18 +75,25 @@ jobs:
           git fetch --depth=1 --no-tags "$UPSTREAM" "$REVISION"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$REVISION"
+          # The Supervisor add-on contains a generated copy that can lag upstream main.
+          # Regenerate only that copy so the full packaging suite runs on the same revision.
+          bash tools/release.sh
+          git diff --exit-code HEAD -- Dockerfile mova_local tests
           python -m pip install pytest
-          python -m pytest -q
+          python -m pytest -q --tb=short
       - name: Build and check the standalone container
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
+          # Build a clean copy of the tested revision without test output or local files.
+          mkdir context
+          git -C source archive "$REVISION" | tar -x -C context
           tag="$IMAGE:sha-$REVISION"
           docker build --platform linux/arm64 --provenance=false \
             --label "org.opencontainers.image.revision=$REVISION" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.url=https://github.com/JustAnotherPU/mova-local-ha/commit/$REVISION" \
-            -t "$tag" source
+            -t "$tag" context
           docker run --rm --network none --read-only --cap-drop ALL --user 1000:1000 \
             --entrypoint python3 "$tag" -B -c 'import mova_local.__main__, mova_local.extras'
           docker save "$tag" | gzip -1 > "$RUNNER_TEMP/mova.tar.gz"
